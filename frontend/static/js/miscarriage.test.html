@@ -159,7 +159,7 @@
     </svg>
 
     <div class="description">
-      <strong>Implementation Detail:</strong> The draw_miscarriage() function checks has_clinical_entries() and sets stroke-width to 3 if diseases or procedures are present.
+      <strong>Implementation Detail:</strong> The draw_pregnancy_triangle() function checks has_clinical_entries() and sets stroke-width to 3 if diseases or procedures are present.
     </div>
   </div>
 
@@ -185,7 +185,7 @@
   <div class="test-container">
     <h2>Summary of Changes</h2>
     <ul>
-      <li>✓ New draw_miscarriage() function draws upward-pointing triangle</li>
+      <li>✓ draw_pregnancy_triangle() draws an upward-pointing triangle</li>
       <li>✓ Triangle size is config.size / 2 (half of unknown diamond)</li>
       <li>✓ draw_person() checks life_status first, before gender</li>
       <li>✓ Miscarriages do not have quadrants (draw_quadrants_unknown is empty anyway)</li>
