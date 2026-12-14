@@ -2,6 +2,7 @@
 import { find_multiple_birth_groups } from "./fhh_multiple_births.js";
 
 let family_tree = [];
+let detached_couples = [];
 
 let data = {};
 let furthest_right = 0;
@@ -9,11 +10,16 @@ let furthest_left = 0;
 
 
 export function set_data (d) {
+  if (data !== d) detached_couples = [];
   data = d;
 }
 
 export function get_data (d) {
   return data;
+}
+
+export function get_detached_couples() {
+  return detached_couples;
 }
 
 export function get_config (d) {
@@ -206,12 +212,12 @@ function partner_in(family, id) {
   return family.mother == id ? family.father : family.mother;
 }
 
-function assign_generations(proband_id) {
+function assign_generations(proband_id, hints = new Map()) {
   generations = new Map([[proband_id, 0]]);
   const queue = [proband_id];
   const visit = (id, gen) => {
     if (exists(id) && !generations.has(id) && !hidden_people.has(id)) {
-      generations.set(id, gen);
+      generations.set(id, hints.get(id) ?? gen);
       queue.push(id);
     }
   };
@@ -247,6 +253,79 @@ function assign_generations(proband_id) {
     }
     spread();
   }
+}
+
+function numbered_generation(id, proband_id) {
+  const match = /^(\d+)-(0[1-9]|10|12)-\d+$/.exec(id);
+  if (!match || !proband_id.startsWith(match[1] + "-01-")) return undefined;
+  const code = Number(match[2]);
+  return code % 2 === 0 ? -code / 2 : (code - 1) / 2;
+}
+
+function has_parent_row_conflict() {
+  for (const [id, row] of generations) {
+    const parents = birth_family(id);
+    if (parents && (generations.get(parents.mother) >= row || generations.get(parents.father) >= row)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function apply_numbered_generation_hints(proband_id) {
+  if (!has_parent_row_conflict()) return;
+
+  const hints = new Map();
+  for (const id of generations.keys()) {
+    const subject_id = data.people[id].placeholder ? id.replace(/^[mf]_/, "") : id;
+    const hint = numbered_generation(subject_id, proband_id);
+    if (hint !== undefined) hints.set(id, hint);
+  }
+
+  // Only retry when the IDs explain a skipped row. They are hints, not parentage.
+  const has_numbered_gap = [...hints].some(([id, row]) => {
+    const parents = birth_family(id);
+    return parents && [parents.mother, parents.father].some((parent) =>
+      !data.people[parent].placeholder && row - hints.get(parent) > 1
+    );
+  });
+  if (!has_numbered_gap) return;
+
+  const original = generations;
+  assign_generations(proband_id, hints);
+  if (has_parent_row_conflict()) generations = original;
+}
+
+function find_detached_couples(proband_id) {
+  const placed_codes = new Map();
+  for (const [id, row] of generations) {
+    if (data.people[id].placeholder) continue;
+    const hint = numbered_generation(id, proband_id);
+    if (hint !== -5 && hint !== -6) continue;
+    placed_codes.set(hint, (placed_codes.get(hint) ?? true) && hint === row);
+  }
+  if (![...placed_codes.values()].some(Boolean)) return [];
+
+  const is_isolated_partner = (id, spouse) => {
+    const person = data.people[id];
+    if (person.placeholder || person.mother || person.father ||
+        person.partners?.some((partner) => partner?.spouse_id && partner.spouse_id !== spouse)) return false;
+    return Object.entries(data.people).every(([other_id, other]) =>
+      other.mother !== id && other.father !== id &&
+      (other_id === spouse || !other.partners?.some((partner) => partner?.spouse_id === id))
+    );
+  };
+
+  const result = [];
+  for (const { mother, father, children } of families.values()) {
+    if (children.length || generations.has(mother) || generations.has(father)) continue;
+    const row = numbered_generation(mother, proband_id);
+    if (!placed_codes.get(row) || numbered_generation(father, proband_id) !== row) continue;
+    if (is_isolated_partner(mother, father) && is_isolated_partner(father, mother)) {
+      result.push({ mother, father, row });
+    }
+  }
+  return result;
 }
 
 function collect_ancestors(id) {
@@ -686,12 +765,15 @@ function keep_multiple_births_adjacent(block) {
 
 export function build_entire_family_tree(proband_id) {
   family_tree = [];
+  const previous_detached = detached_couples;
+  detached_couples = [];
   if (!exists(proband_id)) return family_tree;
 
   add_missing_parents();
   index_families();
   multiple_birth_groups = find_multiple_birth_groups(data["people"]).groups;
   assign_generations(proband_id);
+  apply_numbered_generation_hints(proband_id);
   visited = new Set();
   ancestors = new Set();
   collect_ancestors(proband_id);
@@ -710,14 +792,33 @@ export function build_entire_family_tree(proband_id) {
   keep_multiple_births_adjacent(block);
   let min = Infinity;
   let max = -Infinity;
-  for (const [id, loc] of block.pos) {
+  const place = (id, row, loc) => {
     const person = data["people"][id];
     person.id = id;
-    person.gen = generations.get(id);
+    person.gen = row;
     person.loc = loc;
     family_tree.push(id);
     min = Math.min(min, loc);
     max = Math.max(max, loc);
+  };
+  for (const [id, loc] of block.pos) {
+    place(id, generations.get(id), loc);
+  }
+  detached_couples = find_detached_couples(proband_id);
+  for (const { mother, father, row } of detached_couples) {
+    place(mother, row, max + 3 * GAP);
+    place(father, row, max + GAP);
+  }
+
+  for (const { mother, father } of previous_detached) {
+    for (const id of [mother, father]) {
+      if (!exists(id) || family_tree.includes(id)) continue;
+      const person = data.people[id];
+      person.gen = null;
+      person.loc = null;
+      delete person.x;
+      delete person.y;
+    }
   }
   furthest_left = min;
   furthest_right = max;

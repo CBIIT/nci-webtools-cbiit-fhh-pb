@@ -2,6 +2,7 @@ import {
   build_entire_family_tree,
   set_data,
   get_data,
+  get_detached_couples,
   get_furthest_left,
   get_furthest_right,
   get_generation_count,
@@ -35,6 +36,7 @@ import {
 
 import * as history from "./fhh_history.js";
 import { find_layout_problems } from "./fhh_crossings.js";
+import { get_deceased_state, get_pedigree_notation } from "./fhh_vital_status.js";
 import {
   find_multiple_birth_groups,
   multiple_birth_geometry,
@@ -57,6 +59,11 @@ import {
   get_quadrant_abbreviations,
   remove_procedure_quadrant_flags,
 } from "./fhh_quadrants.js";
+import {
+  find_divorced_partnerships,
+  get_divorce_slash_segments,
+  partnership_key,
+} from "./fhh_partnerships.js";
 
 const svgns = "http://www.w3.org/2000/svg";
 const pencil_cursor = 'url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2224%22 height=%2224%22 viewBox=%220 0 24 24%22%3E%3Cpath d=%22m4 20 4-.8L20 7.2 16.8 4 4.8 16z%22 fill=%22white%22 stroke=%22black%22 stroke-width=%222%22/%3E%3C/svg%3E") 4 20, crosshair';
@@ -65,6 +72,8 @@ var data;
 var annotations;
 var study_name;
 let other_alerts = {};
+let divorced_partnerships = new Set();
+const divorce_notation_drawn = new Set();
 
 let family_tree = [];
 let multiple_birth_by_person = new Map();
@@ -72,6 +81,7 @@ let people_drawn = [];
 let pending_line_start = null;
 let pending_line_element = null;
 let pending_text_annotation = null;
+let annotation_font_size = null;
 let selected_annotation = null;
 let alert_dismiss_timer = null;
 let alert_is_pinned = false;
@@ -139,8 +149,25 @@ function apply_saved_quadrant_colors() {
   }
 }
 
+function transform_saved_coordinates(axis, transform) {
+  const transform_coordinate = (item, key) => {
+    if (Number.isFinite(item?.[key])) item[key] = transform(item[key]);
+  };
+  for (const position of Object.values(annotations?.positions || {})) {
+    transform_coordinate(position, axis);
+  }
+  for (const collection of [annotations?.lines, annotations?.arrows]) {
+    for (const item of collection || []) {
+      transform_coordinate(item, `${axis}1`);
+      transform_coordinate(item, `${axis}2`);
+    }
+  }
+  for (const text of annotations?.texts || []) transform_coordinate(text, axis);
+}
+
 function adjust_layout_spacing(axis, delta) {
   if (!data || !config || !family_select.value) return;
+  finish_pending_text_annotation();
   const current = config[axis];
   const next = Math.min(
     MAX_LAYOUT_SPACING,
@@ -149,7 +176,6 @@ function adjust_layout_spacing(axis, delta) {
   if (next === current) return;
 
   const coordinate = axis === "h_spacing" ? "x" : "y";
-  const endpoint_coordinates = axis === "h_spacing" ? ["x1", "x2"] : ["y1", "y2"];
   const saved_positions = Object.values(annotations?.positions || {});
   const has_saved_positions = saved_positions.some(
     (position) => Number.isFinite(position?.x) && Number.isFinite(position?.y)
@@ -162,19 +188,7 @@ function adjust_layout_spacing(axis, delta) {
       : get_center(data.people[proband_id])[coordinate];
     if (Number.isFinite(anchor)) {
       const ratio = next / current;
-      const scale_coordinate = (item, key) => {
-        if (Number.isFinite(item?.[key])) {
-          item[key] = anchor + (item[key] - anchor) * ratio;
-        }
-      };
-
-      for (const position of saved_positions) scale_coordinate(position, coordinate);
-      for (const collection of [annotations?.lines, annotations?.arrows]) {
-        for (const item of collection || []) {
-          for (const key of endpoint_coordinates) scale_coordinate(item, key);
-        }
-      }
-      for (const text of annotations?.texts || []) scale_coordinate(text, coordinate);
+      transform_saved_coordinates(coordinate, (value) => anchor + (value - anchor) * ratio);
     }
   }
 
@@ -422,6 +436,7 @@ function redo_change() {
 }
 
 function confirm_discard_unsaved_changes() {
+  finish_pending_text_annotation();
   return !history.is_dirty() || window.confirm("You have unsaved changes. Discard them?");
 }
 
@@ -435,7 +450,7 @@ document.addEventListener("keydown", function (event) {
   if (!(event.metaKey || event.ctrlKey)) return;
   const key = event.key.toLowerCase();
   if (key !== "z" && key !== "y") return;
-  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
   event.preventDefault();
   if (key === "y" || event.shiftKey) redo_change();
   else undo_change();
@@ -604,7 +619,7 @@ document.addEventListener("keydown", function (event) {
     open_find_dialog();
     return;
   }
-  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
   if (key === "0") {
     event.preventDefault();
     zoom_to_fit();
@@ -625,9 +640,41 @@ annotation_color_input.addEventListener("input", function () {
   Object.keys(annotation_colors).forEach((collection) => {
     annotation_colors[collection] = color;
   });
-  if (selected_annotation) update_annotation_color(selected_annotation, color);
+  if (pending_text_annotation) {
+    update_annotation_color(pending_text_annotation, color);
+    update_text_annotation_editor();
+  } else if (selected_annotation) {
+    update_annotation_color(selected_annotation, color);
+  }
 });
-annotation_color_input.addEventListener("change", record_change);
+annotation_color_input.addEventListener("change", () => {
+  if (!pending_text_annotation) record_change();
+});
+
+const annotation_font_size_input = document.getElementById("annotation-font-size");
+annotation_font_size_input.addEventListener("change", function () {
+  annotation_font_size = Number(annotation_font_size_input.value);
+  const annotation = pending_text_annotation || selected_annotation;
+  if (annotation?.collection !== "texts") return;
+  annotations.texts[annotation.index].font_size = annotation_font_size;
+  annotation.element.setAttribute("font-size", annotation_font_size);
+  if (pending_text_annotation) {
+    update_text_annotation_editor();
+  } else {
+    record_change();
+  }
+});
+
+function get_annotation_font_size(text = {}) {
+  return text.font_size ?? Math.max(16, (config?.size || 40) * 0.5);
+}
+
+function show_annotation_font_size(size) {
+  if (![...annotation_font_size_input.options].some((option) => Number(option.value) === size)) {
+    annotation_font_size_input.add(new Option(`${size} px`, size));
+  }
+  annotation_font_size_input.value = String(size);
+}
 
 // Non-standard attributes used internally to wire up interactivity (see fhh_move.js
 // attribute selectors); PowerPoint's SVG parser rejects them, so strip them on export.
@@ -644,11 +691,12 @@ const CUSTOM_SVG_ATTRIBUTES = [
   "stub_id",
   "data-adoption-decoration",
   "data-adoption-question-for",
+  "data-annotation-selected",
 ];
 
 function strip_custom_svg_attributes(svg_elem) {
   const clone = svg_elem.cloneNode(true);
-  clone.querySelectorAll("#problem-highlights, .find-highlight, #collapse-toggles").forEach((el) => el.remove());
+  clone.querySelectorAll("#problem-highlights, .find-highlight, #collapse-toggles, [data-annotation-editor]").forEach((el) => el.remove());
   clone.querySelectorAll("*").forEach((el) => {
     CUSTOM_SVG_ATTRIBUTES.forEach((attr) => el.removeAttribute(attr));
   });
@@ -924,7 +972,7 @@ function is_pedigree_build_mode() {
 set_current_action_mode(get_checked_action_radio_value() || "details");
 
 document.addEventListener("keydown", function (event) {
-  if (event.target instanceof Element && event.target.closest("input[type='color'], textarea, [contenteditable='true']")) return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
   if (event.key === "Shift") shift_key_down = true;
   if (event.key === "Control") control_key_down = true;
   update_modifier_action_preview();
@@ -1042,8 +1090,10 @@ function add_placeholder_children() {
 }
 
 export function display_pedigree() {
+  finish_pending_text_annotation();
   clear_pending_line();
   clear_selected_annotation();
+  show_annotation_font_size(annotation_font_size ?? get_annotation_font_size());
   set_data(data);
   other_alerts = {};
   automatic_x_offsets.clear();
@@ -1058,6 +1108,8 @@ export function display_pedigree() {
   }
 
   family_tree = build_entire_family_tree(proband_id);
+  divorced_partnerships = find_divorced_partnerships(data.people, proband_id);
+  divorce_notation_drawn.clear();
   const visible_people = new Set(family_tree);
   const multiple_births = find_multiple_birth_groups(data["people"]);
   multiple_birth_by_person = new Map();
@@ -1075,6 +1127,7 @@ export function display_pedigree() {
 
   draw_frame();
   draw_family_tree(family_tree);
+  refresh_detached_couple_labels();
   draw_collapsed_couple_lines();
   draw_annotation_lines();
   draw_annotation_arrows();
@@ -1935,6 +1988,7 @@ function draw_frame() {
   const svgElem = create_svg(width_of_svg, height_of_svg);
 
   apply_post_layout_adjustments();
+  fit_layout_inside_left_edge();
   for (const person_id in data["people"]) {
     const person = data["people"][person_id];
     if (person.gen != null && person.loc != null) {
@@ -1954,8 +2008,28 @@ function draw_frame() {
   //  center.setAttributeNS(null, "fill", "blue");
 }
 
-// Expands the live SVG's viewBox/width/height (in place) so the given point,
-// plus some padding for the shape and its label, stays within the visible canvas.
+export function get_canvas_padding() {
+  return (config?.size || 40) * 1.5;
+}
+
+function fit_layout_inside_left_edge() {
+  const padding = get_canvas_padding();
+  let saved_shift = 0;
+  let automatic_shift = 0;
+  for (const id of family_tree) {
+    const saved = annotations?.positions?.[id];
+    if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) {
+      saved_shift = Math.max(saved_shift, padding - saved.x);
+    } else {
+      const { x } = get_center(data.people[id]);
+      if (Number.isFinite(x)) automatic_shift = Math.max(automatic_shift, padding - x);
+    }
+  }
+  if (saved_shift > 0) transform_saved_coordinates("x", (value) => value + saved_shift);
+  center_offset.x += Math.max(saved_shift, automatic_shift);
+}
+
+// Keep the left edge fixed while allowing the other sides to expand.
 function expand_canvas_to_fit(x, y) {
   const svgElem = document.getElementById("svg");
   if (!svgElem) return;
@@ -1963,21 +2037,20 @@ function expand_canvas_to_fit(x, y) {
   const viewBox = svgElem.getAttribute("viewBox");
   if (!viewBox) return;
   const [min_x, min_y, width, height] = viewBox.split(" ").map(Number);
-  const padding = (config?.size || 40) * 1.5;
+  const padding = get_canvas_padding();
 
-  const new_min_x = Math.min(min_x, x - padding);
   const new_min_y = Math.min(min_y, y - padding);
   const new_max_x = Math.max(min_x + width, x + padding);
   const new_max_y = Math.max(min_y + height, y + padding);
 
-  if (new_min_x === min_x && new_min_y === min_y && new_max_x === min_x + width && new_max_y === min_y + height) {
+  if (new_min_y === min_y && new_max_x === min_x + width && new_max_y === min_y + height) {
     return;
   }
 
-  const new_width = new_max_x - new_min_x;
+  const new_width = new_max_x - min_x;
   const new_height = new_max_y - new_min_y;
 
-  svgElem.setAttributeNS(null, "viewBox", new_min_x + " " + new_min_y + " " + new_width + " " + new_height);
+  svgElem.setAttributeNS(null, "viewBox", min_x + " " + new_min_y + " " + new_width + " " + new_height);
   svgElem.setAttributeNS(null, "width", new_width * zoom);
   svgElem.setAttributeNS(null, "height", new_height * zoom);
 }
@@ -2154,7 +2227,7 @@ function handle_line_annotation_click(event) {
   }
 
   if (current_action_mode === "annotation-text") {
-    start_text_annotation(event, point);
+    start_text_annotation(point);
     return;
   }
 
@@ -2213,7 +2286,7 @@ function handle_text_annotation_double_click(event) {
     select_radio.dispatchEvent(new Event("change"));
   }
   set_selected_annotation(hit_annotation);
-  start_text_annotation_edit(event, hit_annotation);
+  start_text_annotation_edit(hit_annotation);
 }
 
 function update_line_annotation_preview(event) {
@@ -2271,7 +2344,8 @@ function create_annotation_text_element(text, index) {
   text_elem.setAttribute("y", text.y);
   text_elem.setAttribute("dominant-baseline", "hanging");
   text_elem.setAttribute("font-family", "Arial, sans-serif");
-  text_elem.setAttribute("font-size", Math.max(16, (config?.size || 40) * 0.5));
+  text_elem.setAttribute("font-size", get_annotation_font_size(text));
+  text_elem.style.whiteSpace = "pre";
   text_elem.setAttribute("fill", text.color || "#000000");
   text_elem.setAttribute("stroke", "none");
   text_elem.setAttribute("pointer-events", "none");
@@ -2282,33 +2356,47 @@ function create_annotation_text_element(text, index) {
   return text_elem;
 }
 
-function start_text_annotation(event, point) {
+function start_text_annotation(point) {
   finish_pending_text_annotation();
   annotations = annotations || {};
   annotations.texts = Array.isArray(annotations.texts) ? annotations.texts : [];
 
-  const text_annotation = { x: point.x, y: point.y, text: "", color: annotation_colors.texts };
+  const text_annotation = {
+    x: point.x, y: point.y, text: "", color: annotation_colors.texts,
+    font_size: annotation_font_size ?? get_annotation_font_size(),
+  };
   const text_index = annotations.texts.length;
   annotations.texts.push(text_annotation);
   const text_element = create_annotation_text_element(text_annotation, text_index);
-  open_text_annotation_editor(event, text_annotation, text_element, text_index, true);
+  open_text_annotation_editor(text_annotation, text_element, text_index, true);
 }
 
-function start_text_annotation_edit(event, annotation) {
+function start_text_annotation_edit(annotation) {
   finish_pending_text_annotation();
   const text_annotation = annotations.texts[annotation.index];
-  open_text_annotation_editor(event, text_annotation, annotation.element, annotation.index, false);
+  open_text_annotation_editor(text_annotation, annotation.element, annotation.index, false);
 }
 
-function open_text_annotation_editor(event, text_annotation, text_element, text_index, is_new) {
-  const editor = document.createElement("textarea");
+function open_text_annotation_editor(text_annotation, text_element, text_index, is_new) {
+  const container = document.createElementNS(svgns, "foreignObject");
+  container.setAttribute("data-annotation-editor", "true");
+  const line = document.createElement("div");
+  line.style.fontFamily = "Arial, sans-serif";
+  line.style.lineHeight = "normal";
+  line.style.whiteSpace = "pre";
+  const editor = document.createElement("div");
   editor.className = "annotation-text-editor";
+  editor.contentEditable = "plaintext-only";
+  editor.setAttribute("role", "textbox");
   editor.setAttribute("aria-label", "Annotation text");
-  editor.rows = 1;
-  editor.style.left = `${event.clientX}px`;
-  editor.style.top = `${event.clientY}px`;
-  editor.value = text_annotation.text || "";
-  document.body.appendChild(editor);
+  editor.textContent = text_annotation.text || "";
+  const baseline = document.createElement("span");
+  baseline.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
+  baseline.setAttribute("aria-hidden", "true");
+  line.append(editor, baseline);
+  container.append(line);
+  text_element.parentNode.append(container);
+  text_element.removeAttribute("data-annotation-selected");
 
   pending_text_annotation = {
     collection: "texts",
@@ -2316,14 +2404,31 @@ function open_text_annotation_editor(event, text_annotation, text_element, text_
     item: text_annotation,
     element: text_element,
     editor,
+    container,
+    line,
+    baseline,
     is_new,
-    original_text: text_annotation.text || "",
+    original_item: { ...text_annotation },
   };
+  show_annotation_font_size(get_annotation_font_size(text_annotation));
+  update_text_annotation_editor();
+  for (const type of ["mousedown", "click", "dblclick"]) {
+    editor.addEventListener(type, (event) => event.stopPropagation());
+  }
   editor.addEventListener("input", function () {
-    text_annotation.text = editor.value;
-    text_element.textContent = editor.value;
+    const text = editor.textContent.replace(/[\r\n]/g, " ");
+    if (editor.textContent !== text) {
+      editor.textContent = text;
+      const selection = document.getSelection();
+      selection.selectAllChildren(editor);
+      selection.collapseToEnd();
+    }
+    text_annotation.text = text;
+    text_element.textContent = text;
+    update_text_annotation_editor();
   });
   editor.addEventListener("keydown", function (key_event) {
+    if (key_event.isComposing) return;
     if (key_event.key === "Enter") {
       key_event.preventDefault();
       finish_pending_text_annotation();
@@ -2335,14 +2440,41 @@ function open_text_annotation_editor(event, text_annotation, text_element, text_
   editor.focus();
 }
 
+function update_text_annotation_editor() {
+  if (!pending_text_annotation) return;
+  const { item, element, container, line, editor, baseline } = pending_text_annotation;
+  const size = get_annotation_font_size(item);
+  line.style.fontSize = `${size}px`;
+  editor.style.caretColor = item.color || "#000000";
+  container.setAttribute("width", Math.max(160, element.getComputedTextLength() + size));
+  container.setAttribute("height", size * 2);
+
+  // Measure the SVG's hanging baseline against the HTML caret's alphabetic baseline.
+  const probe = element.cloneNode(true);
+  probe.removeAttribute("data-annotation-collection");
+  probe.removeAttribute("data-annotation-index");
+  probe.setAttribute("visibility", "hidden");
+  probe.textContent = "Mg";
+  element.parentNode.append(probe);
+  const hanging_top = probe.getBBox().y;
+  probe.setAttribute("dominant-baseline", "alphabetic");
+  const baseline_offset = hanging_top - probe.getBBox().y;
+  probe.remove();
+  container.setAttribute("x", item.x);
+  container.setAttribute("y", item.y + baseline_offset - baseline.offsetTop);
+}
+
 function finish_pending_text_annotation() {
   if (!pending_text_annotation) return;
 
   const pending = pending_text_annotation;
-  pending.item.text = pending.editor.value;
-  pending.element.textContent = pending.editor.value;
-  pending.editor.remove();
+  pending.item.text = pending.editor.textContent.replace(/[\r\n]/g, " ");
+  pending.element.textContent = pending.item.text;
+  pending.container.remove();
   pending_text_annotation = null;
+  if (selected_annotation?.element === pending.element) {
+    pending.element.setAttribute("data-annotation-selected", "true");
+  }
 
   if (!pending.item.text.trim()) {
     remove_annotation_at(pending.collection, pending.index);
@@ -2354,13 +2486,16 @@ function cancel_pending_text_annotation() {
   if (!pending_text_annotation) return;
 
   const pending = pending_text_annotation;
-  pending.editor.remove();
+  pending.container.remove();
   pending_text_annotation = null;
   if (pending.is_new) {
     remove_annotation_at(pending.collection, pending.index);
   } else {
-    pending.item.text = pending.original_text;
-    pending.element.textContent = pending.original_text;
+    annotations.texts[pending.index] = pending.original_item;
+    pending.element.textContent = pending.original_item.text || "";
+    pending.element.setAttribute("font-size", get_annotation_font_size(pending.original_item));
+    pending.element.setAttribute("fill", pending.original_item.color || "#000000");
+    set_selected_annotation(selected_annotation);
   }
 }
 
@@ -2503,6 +2638,7 @@ function set_selected_annotation(annotation) {
     const previous_color = previous_item?.color || "#000000";
     if (selected_annotation.collection === "texts") {
       selected_annotation.element.setAttribute("fill", previous_color);
+      selected_annotation.element.removeAttribute("data-annotation-selected");
     } else {
       selected_annotation.element.setAttribute("stroke", previous_color);
       selected_annotation.element.setAttribute("stroke-width", "2");
@@ -2518,7 +2654,10 @@ function set_selected_annotation(annotation) {
     });
     annotation_color_input.value = color;
     if (selected_annotation.collection === "texts") {
-      selected_annotation.element.setAttribute("fill", "#d34b35");
+      selected_annotation.element.setAttribute("fill", color);
+      selected_annotation.element.setAttribute("data-annotation-selected", "true");
+      annotation_font_size = get_annotation_font_size(item);
+      show_annotation_font_size(annotation_font_size);
     } else {
       selected_annotation.element.setAttribute("stroke", "#d34b35");
       selected_annotation.element.setAttribute("stroke-width", "5");
@@ -2535,7 +2674,7 @@ function update_annotation_color(annotation, color) {
 
   const is_selected = selected_annotation?.collection === annotation.collection && selected_annotation.index === annotation.index;
   if (annotation.collection === "texts") {
-    annotation.element.setAttribute("fill", is_selected ? "#d34b35" : color);
+    annotation.element.setAttribute("fill", color);
   } else {
     annotation.element.setAttribute("stroke", is_selected ? "#d34b35" : color);
     if (annotation.collection === "arrows") {
@@ -2561,6 +2700,9 @@ function delete_selected_annotation() {
 
 function remove_annotation_at(collection, index) {
   if (!Array.isArray(annotations?.[collection])) return;
+  document.querySelector(
+    `#svg [data-annotation-collection="${collection}"][data-annotation-index="${index}"]`
+  )?.remove();
   annotations[collection].splice(index, 1);
   if (selected_annotation?.collection === collection) {
     if (selected_annotation.index === index) {
@@ -2690,17 +2832,15 @@ function draw_proband_arrow() {
 }
 
 function draw_person(person_id) {
-  //  console.log(person_id);
   const person = data["people"][person_id];
+  const notation = get_pedigree_notation(person);
 
-  // Check for miscarriage first (takes precedence over gender)
-  if (person && person["life_status"] == "Miscarriage") {
-    draw_miscarriage(person_id);
-    // Miscarriages don't have quadrants
-  } else if (person && person["demographics"]["gender"] == "Male") {
+  if (notation.triangle) {
+    draw_pregnancy_triangle(person_id);
+  } else if (person["demographics"]["gender"] == "Male") {
     draw_male(person_id);
     draw_quadrants_male(person_id);
-  } else if (person && person["demographics"]["gender"] == "Female") {
+  } else if (person["demographics"]["gender"] == "Female") {
     draw_female(person_id);
     draw_quadrants_female(person_id);
   } else {
@@ -2708,11 +2848,8 @@ function draw_person(person_id) {
     draw_quadrants_unknown(person_id);
   }
 
-  const deceased_state = get_deceased_state(data["people"][person_id]);
-  if (deceased_state.isDeceased) {
-    draw_slash(person_id);
-  }
-
+  if (notation.slash) draw_slash(person_id, notation.triangle);
+  if (notation.label) draw_outcome_label(person_id, notation.label);
   draw_adoption_notation(person_id);
 }
 
@@ -2789,6 +2926,25 @@ function draw_childless_partner_lines() {
       const [mother_id, father_id] = female_first ? [id, partner.spouse_id] : [partner.spouse_id, id];
       draw_line_between_parents(get_center(people[mother_id]), get_center(people[father_id]), mother_id, father_id);
     }
+  }
+}
+
+export function refresh_detached_couple_labels(moved_id) {
+  for (const { mother, father } of get_detached_couples()) {
+    if (moved_id && moved_id !== mother && moved_id !== father) continue;
+    const first = data.people[mother];
+    const second = data.people[father];
+    const x = (first.x + second.x) / 2;
+    const y = Math.min(first.y, second.y) - config.size * 0.75;
+    const existing = document.querySelector(`#svg [data-detached-couple="${mother}"]`);
+    const label = existing || draw_label("Not connected to proband", x, y);
+    label.setAttribute("data-detached-couple", mother);
+    label.setAttribute("pointer-events", "none");
+    label.setAttribute("x", x);
+    label.setAttribute("y", y);
+    const bounds = label.getBBox();
+    expand_canvas_to_fit(bounds.x, bounds.y);
+    expand_canvas_to_fit(bounds.x + bounds.width, bounds.y + bounds.height);
   }
 }
 
@@ -2935,27 +3091,6 @@ function set_raw_data_of_person(person_id) {
 function set_optional_text_field(person, key, value) {
   const trimmed_value = value.trim();
   person[key] = trimmed_value ? trimmed_value : null;
-}
-
-function get_deceased_state(person) {
-  if (typeof person.deceased === "boolean") {
-    return {
-      isDeceased: person.deceased,
-      deathDate: person.deathdate || "",
-    };
-  }
-
-  if (person.deceased && typeof person.deceased === "string") {
-    return {
-      isDeceased: true,
-      deathDate: person.deceased,
-    };
-  }
-
-  return {
-    isDeceased: false,
-    deathDate: person.deathdate || "",
-  };
 }
 
 function show_demographics_edit_dialog(person) {
@@ -4474,36 +4609,20 @@ function draw_female(person_id) {
 
 }
 
-function draw_miscarriage(person_id) {
-  if (!data["people"][person_id]) return;
-  let person = data["people"][person_id];
+function draw_pregnancy_triangle(person_id) {
+  const person = data["people"][person_id];
+  const center = get_center(person);
+  const { x, y } = center;
+  person.x = x;
+  person.y = y;
 
-  let center = get_center(person);
-  person.x = center.x;
-  person.y = center.y;
-
-  let x = person.x;
-  let y = person.y;
-  let s = config.size / 2;  // Half height (same as top half of diamond)
-
-  // Draw upward-pointing triangle: upper half of the unknown diamond
-  // Same width as diamond (config.size), half the height
-  // Top point: (x, y - s)
-  // Bottom left: (x - s, y)
-  // Bottom right: (x + s, y)
-  const el = draw_triangle(
-    x,
-    y - s,
-    x - s,
-    y,
-    x + s,
-    y
-  );
+  const s = config.size / 2;
+  const el = draw_triangle(x, y - s, x - s, y, x + s, y);
   el.setAttributeNS(null, "id", person_id);
   el.setAttributeNS(null, "name", person_id);
-  el.setAttributeNS(null, "sex", "Miscarriage");
-  el.setAttributeNS(null, "cx", center.x);
-  el.setAttributeNS(null, "cy", center.y);
+  el.setAttributeNS(null, "sex", person.life_status);
+  el.setAttributeNS(null, "cx", x);
+  el.setAttributeNS(null, "cy", y);
   el.setAttributeNS(null, "fill", config.default_color || "lightblue");
 
   if (has_clinical_entries(person)) el.setAttributeNS(null, "stroke-width", "3");
@@ -4512,10 +4631,14 @@ function draw_miscarriage(person_id) {
   people_drawn.push(person_id);
   add_clicking_to_element(el, person_id);
 
-  if (!data["people"][person_id].placeholder) {
+  if (!person.placeholder) {
     draw_name(center, person_id);
+    if (person.life_status === "Abortion") {
+      draw_pedigree_symbol(center, person_id);
+      draw_born_and_deceased(center, person_id);
+      draw_highlighted_diseases(center, person_id);
+    }
   }
-
 }
 
 function draw_unknown(person_id) {
@@ -4553,21 +4676,30 @@ function draw_unknown(person_id) {
 
 }
 
-function draw_slash(person_id) {
-  if (!data["people"][person_id]) return;
-  let person = data["people"][person_id];
-
-  let center = get_center(person);
-  person.x = center.x;
-  person.y = center.y;
-  const s = config.size / 2;
+function draw_slash(person_id, triangle) {
+  const { x, y } = data["people"][person_id];
+  // The triangle sits above its anchor, so center the slash higher.
+  const offset = triangle ? config.size / 4 : 0;
+  const reach = config.size / 2 - offset + 5;
   const slash_elem = draw_line(
-    person.x - s - 5 ,
-    person.y + s + 5,
-    person.x + s + 5,
-    person.y - s - 5
+    x - reach,
+    y - offset + reach,
+    x + reach,
+    y - offset - reach
   );
   slash_elem.setAttributeNS(null, "id", person_id);
+}
+
+function draw_outcome_label(person_id, text) {
+  const { x, y } = data["people"][person_id];
+  const label = draw_label(text, x, y);
+  label.setAttribute("id", person_id);
+  label.setAttribute("dominant-baseline", "central");
+  label.setAttribute("font-weight", "bold");
+  label.setAttribute("paint-order", "stroke");
+  label.setAttribute("stroke", "white");
+  label.setAttribute("stroke-width", "3");
+  label.setAttribute("pointer-events", "none");
 }
 
 function has_clinical_entries(person) {
@@ -4698,6 +4830,25 @@ function draw_line_between_parents(
   elem.setAttributeNS(null, "stroke-width", "2");
   elem.setAttributeNS(null, "mother_id", mother_id);
   elem.setAttributeNS(null, "father_id", father_id);
+
+  const key = partnership_key(mother_id, father_id);
+  if (divorced_partnerships.has(key) && !divorce_notation_drawn.has(key)) {
+    divorce_notation_drawn.add(key);
+    draw_divorce_slashes(mother_id, father_id);
+  }
+}
+
+function draw_divorce_slashes(mother_id, father_id) {
+  const mother = data.people[mother_id];
+  const father = data.people[father_id];
+  for (const segment of get_divorce_slash_segments(mother, father, config.size)) {
+    const mark = draw_line(...segment);
+    mark.setAttribute("mother_id", mother_id);
+    mark.setAttribute("father_id", father_id);
+    mark.setAttribute("data-divorce-mark", "true");
+    mark.setAttribute("stroke-width", "2");
+    mark.setAttribute("pointer-events", "none");
+  }
 }
 
 function draw_line_connecting_parents_down(

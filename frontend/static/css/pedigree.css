@@ -461,17 +461,26 @@ body {
 }
 
 .annotation-text-editor {
-  position:fixed;
-  z-index:30;
-  min-width:180px;
-  min-height:32px;
-  padding:4px;
-  border:1px solid #444;
-  background:#fff;
-  color:#111;
-  font:20px sans-serif;
-  resize:none;
-  overflow:hidden;
+  display:inline-block;
+  vertical-align:baseline;
+  min-width:1em;
+  padding:0;
+  border:0;
+  outline:1px dashed #777;
+  background:transparent;
+  color:transparent;
+  font:inherit;
+  white-space:pre;
+}
+
+.annotation-text-editor::selection {
+  color:transparent;
+  background:rgba(70, 130, 180, 0.2);
+}
+
+#svg [data-annotation-selected] {
+  outline:1px dashed #d34b35;
+  outline-offset:3px;
 }
 
 .radio-block input[type="radio"] {

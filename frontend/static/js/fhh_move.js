@@ -1,8 +1,12 @@
 
 import { find_all_descendants, get_data } from "./fhh_build_pedigree.js";
-import { get_config, ensure_canvas_fits_point, sibship_bar_y, record_change, get_zoom } from "./fhh_display_pedigree.js";
+import {
+  get_config, get_canvas_padding, ensure_canvas_fits_point, sibship_bar_y, record_change, get_zoom,
+  refresh_detached_couple_labels,
+} from "./fhh_display_pedigree.js";
 import { find_multiple_birth_groups, multiple_birth_geometry } from "./fhh_multiple_births.js";
 import { adoption_notation, adoption_question_position } from "./fhh_adoption.js";
+import { get_divorce_slash_segments } from "./fhh_partnerships.js";
 
 var free_move = false;
 var slide_move = false;
@@ -40,17 +44,29 @@ export function start_free_move(e, move_target = e.target) {
 }
 
 function free_move_element(e) {
-  let diff_x = (page_x - e.pageX) / get_zoom();
-  let diff_y = (page_y - e.pageY) / get_zoom();
+  const diff_x = (page_x - e.pageX) / get_zoom();
+  const diff_y = (page_y - e.pageY) / get_zoom();
   page_x = e.pageX;
   page_y = e.pageY;
 
   if (target) {
+    move_people(moving_birth_members, diff_x, diff_y);
+  }
+}
 
-    for (const person_id of moving_birth_members) {
-      move_all_elements_of_a_person(person_id, diff_x, diff_y);
+function move_people(ids, diff_x, diff_y) {
+  if (diff_x > 0) {
+    const people = get_data().people;
+    const padding = get_canvas_padding();
+    for (const id of ids) {
+      const person = people[id];
+      if (person?.gen != null && Number.isFinite(person.x)) {
+        diff_x = Math.min(diff_x, Math.max(0, person.x - padding));
+      }
     }
   }
+  if (!diff_x && !diff_y) return;
+  for (const id of ids) move_all_elements_of_a_person(id, diff_x, diff_y);
 }
 
 function move_all_elements_of_a_person(person_id, diff_x, diff_y) {
@@ -75,6 +91,7 @@ function move_all_elements_of_a_person(person_id, diff_x, diff_y) {
   }
 
   refresh_family_connectors(person_id);
+  refresh_detached_couple_labels(person_id);
 }
 
 // Redraws the drop, horizontal sibship line and child stubs of every family the person belongs to.
@@ -92,6 +109,16 @@ function refresh_family_connectors(person_id) {
   if (person.mother && person.father) couples.add(person.mother + "|" + person.father);
   for (const id in people) {
     if (people[id].mother == person_id || people[id].father == person_id) couples.add(people[id].mother + "|" + people[id].father);
+    for (const partner of people[id].partners || []) {
+      if (id !== person_id && partner?.spouse_id !== person_id) continue;
+      const spouse_id = partner?.spouse_id;
+      if (!people[spouse_id] || spouse_id === id) continue;
+      const first_is_female = people[id].demographics?.gender === "Female";
+      const [mother_id, father_id] = first_is_female
+        ? [id, spouse_id]
+        : [spouse_id, id];
+      couples.add(mother_id + "|" + father_id);
+    }
   }
 
   for (const couple of couples) {
@@ -133,6 +160,27 @@ function refresh_family_connectors(person_id) {
         }
       }
     }
+  }
+
+  const divorce_marks = [...document.querySelectorAll("[data-divorce-mark]")];
+  for (const mark of divorce_marks) {
+    const mother_id = mark.getAttribute("mother_id");
+    const father_id = mark.getAttribute("father_id");
+    if (mother_id !== person_id && father_id !== person_id) continue;
+    const segments = get_divorce_slash_segments(
+      people[mother_id],
+      people[father_id],
+      get_config().size
+    );
+    const marks = divorce_marks.filter(
+      (element) =>
+        element.getAttribute("mother_id") === mother_id &&
+        element.getAttribute("father_id") === father_id
+    );
+    marks.forEach((element, index) => {
+      const segment = segments[index];
+      if (segment) set_line(element, ...segment);
+    });
   }
 }
 
@@ -188,8 +236,7 @@ export function start_slide_move(e, move_target = e.target) {
 
 // Sliding does not allow vertical movement, so zero that youngest_gen
 function slide_move_element(e) {
-  let diff_x = (page_x - e.pageX) / get_zoom();
-  let diff_y = 0;
+  const diff_x = (page_x - e.pageX) / get_zoom();
   page_x = e.pageX;
   page_y = e.pageY;
 
@@ -202,9 +249,7 @@ function slide_move_element(e) {
         moving_people.add(descendant_id);
       }
     }
-    for (const person_id of moving_people) {
-      move_all_elements_of_a_person(person_id, diff_x, diff_y);
-    }
+    move_people(moving_people, diff_x, 0);
   }
 }
 

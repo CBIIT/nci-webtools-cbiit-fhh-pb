@@ -14,6 +14,22 @@ python web.py
 
 This serves the application with local API routes for development and testing.
 
+The pedigree canvas has a fixed left edge. **Free** and **Slide** movement
+stop at that edge; the other edges can still expand. A saved drawing that
+extends left of the edge is shifted right as a whole, including its annotations.
+The saved file is not changed unless you save the layout.
+
+## Text annotations
+
+Choose **Text**, a color, and a font size, then click the pedigree to type.
+The live SVG text is the preview, so its appearance stays the same when you
+finish with **Enter**. **Escape** cancels the edit. The editor follows the
+pedigree zoom.
+
+Select existing text to change its size, or double-click to edit its wording.
+Each annotation keeps its own size when saved or exported. Older annotations
+without a size retain their previous default appearance.
+
 ## Quadrant assignments
 
 The four positions of `quad_abbrs` represent top right, top left, bottom left,
@@ -65,6 +81,37 @@ brackets and a `?`; the question mark indicates that adoption itself is
 uncertain. The `?` appears on the child connector, or beside the symbol when no
 parent connector is available. Adoption by a relative is not inferred because
 the data has no separate adoptive-parent relationship.
+
+## Generation rows
+
+Automatic layout follows recorded parent and partner links. If a parent lands
+on or below a child's row and the numbered subject IDs indicate a link that
+skips a generation, the layout tries the numbered rows. It uses that layout
+only if every drawn parent stays above their children. Saved positions still
+take precedence; use **Reset** to recalculate the automatic layout.
+
+An isolated generation-10 or generation-12 couple can appear beside an
+already established row of the same generation. It is labeled **Not connected
+to proband** and has no connector to the main tree.
+
+## Pregnancy outcome notation
+
+Miscarriage and abortion both use a triangle regardless of recorded sex.
+Miscarriage triangles are unslashed, and abortion triangles are always slashed.
+Stillbirths keep the usual square, circle, or diamond with `SB` in the center.
+Stillbirths and other records use the recorded deceased status to determine
+whether to draw a slash.
+
+## Partnership notation
+
+The pedigree draws double slashes across partner lines for recorded Divorced
+or Separated status. For a known blood-relative/non-relative pair, the
+non-relative partner's marital status identifies the relationship status.
+Where status is not recorded, the partnership with the clearly youngest child
+is treated as Married and other partnerships as Divorced. If child dates are
+missing or ambiguous, no inferred slash is drawn. Multiple-partner cases with
+no partner connected to the proband through recorded parentage are left
+unmarked.
 
 ## Building for Deployment
 

@@ -85,6 +85,79 @@ test("build_entire_family_tree adds placeholder ancestors and generation metadat
   assert.equal(pedigree.get_generation_count(), 4);
 });
 
+function numbered_family(entries) {
+  const id = (suffix) => `10001-${suffix}`;
+  const people = Object.fromEntries(entries.map(([suffix, mother, father, spouse]) => [
+    id(suffix),
+    {
+      demographics: { gender: "Unknown" },
+      mother: mother ? id(mother) : null,
+      father: father ? id(father) : null,
+      partners: spouse ? [{ spouse_id: id(spouse) }] : [],
+    },
+  ]));
+  pedigree.set_data({ people });
+  return { people, id };
+}
+
+const skipped_generation = [
+  ["01-001", "02-001"],
+  ["02-001", "04-001"],
+  ["04-001", "06-001", "08-001"],
+  ["06-001", "08-002"],
+  ["08-001", "10-001", "10-002"],
+  ["08-002", "10-001", "10-002"],
+  ["10-001", "12-001", "12-002"],
+  ["10-002"],
+  ["12-001"],
+  ["12-002"],
+];
+
+test("numbered rows separate generations when a recorded parent link skips a row", () => {
+  const { people, id } = numbered_family(skipped_generation);
+  const tree = pedigree.build_entire_family_tree(id("01-001"));
+  const row = (suffix) => people[id(suffix)].gen;
+
+  assert.equal(row("08-001"), row("08-002"));
+  assert.equal(row("10-001"), row("08-002") - 1);
+  assert.equal(row("12-001"), row("10-001") - 1);
+  assert.equal(row("04-001") - row("08-001"), 2);
+  assert.equal(people[id("04-001")].father, id("08-001"));
+  assert.equal(Object.keys(pedigree.check_for_overlaps(tree)).length, 0);
+});
+
+test("numbered rows are not used if they would put a recorded parent on the child's row", () => {
+  const { people, id } = numbered_family([...skipped_generation, ["08-003", "08-002"]]);
+  pedigree.build_entire_family_tree(id("01-001"));
+
+  assert.equal(people[id("08-003")].gen, people[id("08-002")].gen + 1);
+  assert.notEqual(people[id("08-001")].gen, people[id("08-002")].gen);
+});
+
+test("an isolated older couple is drawn apart on its established generation row", () => {
+  const { people, id } = numbered_family([
+    ...skipped_generation,
+    ["12-003", null, null, "12-004"], ["12-004", null, null, "12-003"],
+    ["10-003"], ["10-004", null, null, "12-005"], ["12-005"],
+  ]);
+  const tree = pedigree.build_entire_family_tree(id("01-001"));
+  const couple = [id("12-003"), id("12-004")];
+  const [detached, ...others] = pedigree.get_detached_couples();
+
+  assert.equal(others.length, 0);
+  assert.deepEqual([detached.mother, detached.father].sort(), couple);
+  assert.ok(couple.every((id) => tree.includes(id)));
+  assert.ok(couple.every((person_id) => people[person_id].gen === people[id("12-001")].gen));
+  const main_right = Math.max(...tree.filter((id) => !couple.includes(id)).map((id) => people[id].loc));
+  assert.ok(couple.every((id) => people[id].loc > main_right));
+  assert.ok(["10-003", "10-004", "12-005"].every((suffix) => !tree.includes(id(suffix))));
+
+  for (const id of couple) Object.assign(people[id], { partners: [], x: 100, y: 200 });
+  const rebuilt = pedigree.build_entire_family_tree(id("01-001"));
+  assert.ok(couple.every((id) => !rebuilt.includes(id) && people[id].loc === null));
+  assert.ok(couple.every((id) => pedigree.check_for_unplaced_people().includes(id)));
+});
+
 test("build_entire_family_tree assigns locations without overlaps on the sample fixture", () => {
   const tree = runSilently(() => pedigree.build_entire_family_tree(fixture.proband));
   const data = pedigree.get_data();
