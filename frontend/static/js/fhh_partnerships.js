@@ -8,7 +8,8 @@ function normalized_marital_status(person) {
 
 function eligible_status(person) {
   const status = normalized_marital_status(person);
-  return ["married", "divorced", "separated"].includes(status) ? status : null;
+  if (status === "divorced" || status === "separated") return "divorced";
+  return status === "married" ? status : null;
 }
 
 function birth_date_range(value) {
