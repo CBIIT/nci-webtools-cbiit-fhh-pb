@@ -47,6 +47,32 @@ test("the non-relative partner's recorded divorced or separated status applies t
   assert.ok(!divorced.has(partnership_key("third_relative", "current_partner")));
 });
 
+test("divorced and separated statuses agree that a partnership is not married", () => {
+  const people = {
+    proband: person(),
+    first_relative: person("Divorced", { mother: "proband" }),
+    second_relative: person("Separated", { mother: "proband" }),
+  };
+  add_partner(people, "first_relative", "second_relative");
+  add_partner(people, "second_relative", "first_relative");
+
+  const divorced = find_divorced_partnerships(people, "proband");
+  assert.ok(divorced.has(partnership_key("first_relative", "second_relative")));
+});
+
+test("a married status conflicts with a divorced or separated status", () => {
+  const people = {
+    proband: person(),
+    married_relative: person("Married", { mother: "proband" }),
+    separated_relative: person("Separated", { mother: "proband" }),
+  };
+  add_partner(people, "married_relative", "separated_relative");
+  add_partner(people, "separated_relative", "married_relative");
+
+  const divorced = find_divorced_partnerships(people, "proband");
+  assert.ok(!divorced.has(partnership_key("married_relative", "separated_relative")));
+});
+
 test("multiple partnerships with one clearly newest child slash the older partnerships", () => {
   const people = {
     proband: person(),
